@@ -1,0 +1,290 @@
+#!/usr/bin/python3 -I
+"""Run local AI clients with a shutdown hold for each active job."""
+
+import argparse
+import hashlib
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CHANNEL = "WORKSTATION_HOLD_SOCKET"
+EVENTS = {
+  "codex": {
+    "UserPromptSubmit": "begin",
+    "Stop": "finish",
+    "Interrupt": "cancel",
+    "SubagentStart": "child-begin",
+    "SubagentStop": "child-finish",
+    "SessionEnd": "end",
+  },
+  "copilot": {
+    "userPromptSubmitted": "begin",
+    "agentStop": "finish",
+    "subagentStart": "child-begin",
+    "subagentStop": "child-finish",
+    "sessionEnd": "end",
+  },
+}
+
+
+def hook_file(client):
+  if client == "codex":
+    root = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+    return root / "hooks.json"
+  root = Path(os.getenv("COPILOT_HOME") or Path.home() / ".copilot")
+  return root / "hooks" / "workstation-hold.json"
+
+
+def hook_config(client):
+  hooks = {}
+  for name, action in EVENTS[client].items():
+    command = f'"$HOME/.local/bin/workstation-agent" event {client} {action}'
+    if client == "codex":
+      wait = 12 if action.endswith("begin") else 3
+      handler = {"type": "command", "command": command, "timeout": wait}
+      hooks[name] = [{"hooks": [handler]}]
+    else:
+      hooks[name] = [{"type": "command", "bash": command, "timeoutSec": 12}]
+  return {"hooks": hooks} if client == "codex" else {"version": 1, "hooks": hooks}
+
+
+def setup(clients, apply, tools_only):
+  """Create missing files only. Stop before writing if a destination conflicts."""
+  dest = Path.home() / ".local/bin"
+  files = {
+    dest / f: (HERE / f).read_bytes()
+    for f in ("workstation-agent", "hold-job.sh")
+  }
+  if not tools_only:
+    for client in clients:
+      files[hook_file(client)] = (
+        json.dumps(hook_config(client), indent=2) + "\n"
+      ).encode()
+  pending = {}
+  for path, data in files.items():
+    if path.is_symlink() or (
+      path.exists() and (not path.is_file() or path.read_bytes() != data)
+    ):
+      raise ValueError(
+        f"Existing file differs, refusing to replace {path}. "
+        "Use the 'hooks' command for manual merging."
+      )
+    if not path.exists():
+      pending[path] = data
+      print("Create" if apply else "Would create", path)
+  if not apply:
+    print("Preview only. Add --apply to create missing files.")
+    return
+  os.umask(0o077)
+  for path, data in pending.items():
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as file:
+      file.write(data)
+      if path.parent == dest:
+        os.fchmod(file.fileno(), 0o700)
+  print("Review and enable the hooks in each CLI before relying on them.")
+
+
+def job_key(client, action, data):
+  # Only send opaque identifiers. Never copy a prompt, output, or project path.
+  session = data.get("session_id") or data.get("sessionId")
+  if not session:
+    raise ValueError("Missing session ID")
+  agent = data.get("agent_id") or data.get("agentId")
+  if action.startswith("child-"):
+    if not agent:
+      raise ValueError("Missing agent ID")
+    # Child start/stop notifications may occur in different parent turns.
+    job = ["child", agent]
+  else:
+    job = ["root", data.get("turn_id") if client == "codex" else None]
+
+  def digest(obj):
+    return hashlib.sha256(json.dumps(obj).encode()).hexdigest()[:24]
+
+  return [digest([client, session]), digest(job)]
+
+
+def send(client, action):
+  address = os.getenv(CHANNEL)
+  if not address:
+    return  # ordinary CLI launches outside the wrapper are unaffected
+  msg = [action, *job_key(client, action, json.load(sys.stdin))]
+  with socket.socket(socket.AF_UNIX) as conn:
+    conn.settimeout(10)
+    conn.connect(address)
+    conn.sendall(json.dumps(msg).encode())
+    conn.shutdown(socket.SHUT_WR)
+    if conn.recv(16) != b"ok":
+      raise RuntimeError(
+        "The controller did not confirm the requested hold change"
+      )
+
+
+def release(hold):
+  # EOF ends this one reader, even if the controller crashed. No shared PID file.
+  hold.stdin.close()
+  hold.stdout.close()
+  try:
+    hold.wait(timeout=1)
+  except subprocess.TimeoutExpired:
+    # Terminate only our own lock process if it never reached the reader.
+    hold.terminate()
+    try:
+      hold.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+      hold.kill()
+      hold.wait()
+
+
+def acquire(label):
+  # systemd-inhibit runs the reader only after logind grants the lock.
+  command = [
+    "/bin/bash",
+    str(HERE / "hold-job.sh"),
+    label,
+    "--",
+    "/bin/sh",
+    "-c",
+    'printf "ready\\n"; read -r done || :',
+  ]
+  hold = subprocess.Popen(
+    command, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+  )
+  try:
+    if (
+      select.select([hold.stdout], [], [], 6)[0]
+      and hold.stdout.readline() == b"ready\n"
+    ):
+      return hold
+    raise RuntimeError(
+      "Shutdown hold unavailable. Check systemd-logind and permissions."
+    )
+  except BaseException:
+    release(hold)
+    raise
+
+
+def change(holds, message, client):
+  action, session, job = message
+  key = (session, job)
+  if action in ("begin", "child-begin"):
+    if key not in holds:
+      holds[key] = acquire(f"{client}-{session[:6]}-{job[:6]}")
+  elif action in ("finish", "child-finish", "cancel"):
+    if key in holds:
+      release(holds.pop(key))
+  elif action == "end":
+    for owned in [k for k in holds if k[0] == session]:
+      release(holds.pop(owned))
+  else:
+    raise ValueError("Unknown lifecycle event")
+
+
+def launch(client, args):
+  # For one-shot commands, make lock acquisition a prerequisite to execution.
+  one_shot = (client == "codex" and args[:1] in (["exec"], ["review"])) or (
+    client == "copilot" and args[:1] in (["-p"], ["--prompt"])
+  )
+  if one_shot:
+    os.environ.pop(CHANNEL, None)
+    os.execv(
+      "/bin/bash",
+      ["bash", str(HERE / "hold-job.sh"), client, "--", client, *args],
+    )
+  if not hook_file(client).is_file():
+    raise ValueError(
+      f"Missing {hook_file(client)}. Run setup for {client} first."
+    )
+
+  holds = {}
+  with (
+    tempfile.TemporaryDirectory(prefix="agent-hold-", dir="/tmp") as directory,
+    socket.socket(socket.AF_UNIX) as server,
+  ):
+    address = str(Path(directory) / "control")
+    server.bind(address)
+    server.listen(16)
+    command = subprocess.Popen(
+      [client, *args], env={**os.environ, CHANNEL: address}
+    )
+
+    def forward(signum, _frame):
+      command.send_signal(signum)
+
+    # Ctrl+C already reaches both members of the foreground process group.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+      signal.signal(sig, forward)
+    try:
+      while command.poll() is None:
+        for key, hold in list(holds.items()):
+          if hold.poll() is not None:
+            release(holds.pop(key))
+            print(
+              "Warning: shutdown protection ended unexpectedly.", file=sys.stderr
+            )
+        if not select.select([server], [], [], 0.2)[0]:
+          continue
+        conn, _ = server.accept()
+        with conn:
+          conn.settimeout(2)
+          try:
+            with conn.makefile("rb") as stream:
+              msg = json.loads(stream.read(512))
+            change(holds, msg, client)
+            conn.sendall(b"ok")
+          except (OSError, ValueError, RuntimeError, TypeError) as error:
+            print(f"Shutdown protection: {error}", file=sys.stderr)
+      code = command.returncode
+      return code if code >= 0 else 128 - code
+    finally:
+      for hold in holds.values():
+        release(hold)
+
+
+def main():
+  parser = argparse.ArgumentParser(description=__doc__)
+  commands = parser.add_subparsers(dest="action", required=True)
+  install = commands.add_parser(
+    "setup", help="Preview or install user-level files"
+  )
+  install.add_argument("clients", nargs="+", choices=EVENTS)
+  install.add_argument("--apply", action="store_true")
+  install.add_argument(
+    "--tools-only", action="store_true", help="Leave all hook files untouched"
+  )
+  hooks = commands.add_parser("hooks", help="Print JSON for manual integration")
+  hooks.add_argument("client", choices=EVENTS)
+  event = commands.add_parser("event", help="Internal lifecycle hook")
+  event.add_argument("client", choices=EVENTS)
+  event.add_argument("name")
+  for client in EVENTS:
+    commands.add_parser(client, help=f"Run {client} with its original arguments")
+  if sys.argv[1:2] and sys.argv[1] in EVENTS:
+    return launch(sys.argv[1], sys.argv[2:])
+  args = parser.parse_args()
+  if args.action == "setup":
+    setup(args.clients, args.apply, args.tools_only)
+  elif args.action == "hooks":
+    print(json.dumps(hook_config(args.client), indent=2))
+  else:
+    send(args.client, args.name)
+
+
+if __name__ == "__main__":
+  try:
+    sys.exit(main())
+  except (OSError, RuntimeError, ValueError) as exc:
+    print(f"workstation-agent: {exc}", file=sys.stderr)
+    if sys.argv[1:2] == ["event"] and not sys.argv[-1].endswith("begin"):
+      # Exit 2 on a Codex Stop hook asks it to continue the turn.
+      sys.exit(1)
+    sys.exit(2)

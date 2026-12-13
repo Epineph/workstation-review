@@ -1,0 +1,13 @@
+{
+  "r.executablePath": "/usr/bin/R",
+  "r.consolePath": "${userHome}/.local/share/codex-arch-kit/venv/bin/radian",
+  "r.consoleArgs": ["--r-binary=/usr/bin/R", "--no-save", "--no-restore"],
+  "r.bracketedPaste": true,
+  "r.alwaysUseActiveTerminal": false,
+  "r.sessionWatcher": true,
+  "[r]": {
+    "editor.tabSize": 2,
+    "editor.insertSpaces": true,
+    "editor.formatOnSave": false
+  }
+}

@@ -1,0 +1,13 @@
+<toolSet name="Project R">
+  <tool name="Run saved R file" description="Run the current R script from the project root"
+        showInMainMenu="true" showInEditor="true" showInProject="true"
+        showInSearchPopup="true" disabled="false" useConsole="true"
+        showConsoleOnStdOut="true" showConsoleOnStdErr="true"
+        synchronizeAfterRun="true">
+    <exec>
+      <option name="COMMAND" value="/usr/bin/Rscript" />
+      <option name="PARAMETERS" value="&quot;$FilePath$&quot;" />
+      <option name="WORKING_DIRECTORY" value="$ProjectFileDir$" />
+    </exec>
+  </tool>
+</toolSet>
