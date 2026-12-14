@@ -1,4 +1,4 @@
-# R across VS Code, Neovim, Geany and IntelliJ IDEA
+# R and workstation editor settings
 
 These are opt-in examples for Arch Linux. Test them with the included
 `sample` folder first. Merge only the desired entries into existing
@@ -6,12 +6,41 @@ configuration and keep a copy of each original file. The examples contain
 no login details. The optional [Linux helper](SHUTDOWN.md) requests a shutdown
 hold during active work in supported agent sessions.
 
-| Editor | R integration in this bundle | First check |
+| Editor | R integration | First check |
 | --- | --- | --- |
 | VS Code | Native R for background tasks and **radian** for the interactive console | Create an R terminal and source the sample |
+| RStudio | Native R console, optional clean-start preferences | Open the sample project and source `R/check.R` |
+| Sublime Text | Saved-file checks via an optional local build system | Run the R syntax check on `R/check.R` |
 | Neovim or NvChad | R console and script runner, optional R.nvim, on-demand Codex and Copilot commands | `:ProjectRFile` then `:ProjectR` |
 | Geany | R file type, two spaces, project-root Execute action | Open the sample as a Geany project and press F5 on `R/check.R` |
 | IntelliJ IDEA | External Tool for a saved R script, optional JetBrains R plugin | Run the tool on `R/check.R` |
+
+## Back up and restore local settings
+
+Use the [configuration snapshot helper](linux/config-snapshot.py) from the
+bundle root on Linux. Pass paths relative to your home directory. Include
+planned new files if a rollback should remove them. Do not include
+authentication stores, session history, or research data.
+
+```bash
+snapshot=$(python3 linux/config-snapshot.py backup \
+  .config/Code/User/settings.json \
+  .config/rstudio/rstudio-prefs.json) &&
+  printf '%s\n' "$snapshot"
+```
+
+Keep the printed path. Snapshots live outside Git under
+`~/.local/state/workstation-config-backups/`. Preview before restoring, then
+save your work and close the affected editors before applying the restore.
+
+```bash
+python3 linux/config-snapshot.py restore "$snapshot"
+python3 linux/config-snapshot.py restore "$snapshot" --apply
+```
+
+The restore verifies the original snapshot and saves another snapshot of the
+current files before replacing or removing anything. It does not uninstall
+packages or restore settings that were not listed.
 
 ## Use one R installation
 
@@ -188,6 +217,11 @@ your IDE solely to enable this plugin.
 
 ## RStudio and JupyterLab
 
+For a clean default workspace in RStudio, set `load_workspace` to `false`
+and `save_workspace` to `"never"` in `~/.config/rstudio/rstudio-prefs.json`.
+Project preferences can override these. Existing `.RData` files are not
+deleted; save any objects you need explicitly before closing a session.
+
 If you use RStudio, open the same project and run the sample in the R
 console. Keep the `UserScripts` RStudio IPC experiment separate. It changes
 a Copilot indexing preference, not the R interpreter. For notebooks, use
@@ -195,6 +229,14 @@ an [IRkernel](https://github.com/IRkernel/IRkernel) registered with the intended
 R and Jupyter installation. Confirm the kernel's working directory and
 library in the notebook. Building the checked-out JupyterLab source is
 unnecessary for that workflow.
+
+## Sublime Text
+
+On a profile with **Workstation Checks** installed, select the build system
+and use **Tools > Build With** to choose a check for the saved file. The R
+check parses the script without running it. The TypeScript check uses the
+project's own `node_modules/.bin/tsc` and requires a saved Sublime project
+file at the project root. Other checks use the installed command-line tools.
 
 ## Verification
 
